@@ -1,0 +1,341 @@
+name: build-apk
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: write project
+        run: |
+          mkdir -p src/main/java/com/camo/overlay
+          cat > settings.gradle <<'CAMO_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = 'camo'
+          CAMO_EOF
+          cat > build.gradle <<'CAMO_EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2'
+          }
+
+          android {
+              namespace 'com.camo.overlay'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.camo.overlay'
+                  minSdk 24
+                  targetSdk 33
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              options.encoding = 'UTF-8'
+          }
+          CAMO_EOF
+          cat > src/main/AndroidManifest.xml <<'CAMO_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <application
+                  android:label="Camo"
+                  android:allowBackup="false">
+                  <activity
+                      android:name=".App"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".App$OverlayService"
+                      android:exported="false" />
+              </application>
+          </manifest>
+          CAMO_EOF
+          cat > src/main/java/com/camo/overlay/App.java <<'CAMO_EOF'
+          package com.camo.overlay;
+
+          import android.app.Activity;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.graphics.PixelFormat;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.provider.Settings;
+          import android.util.DisplayMetrics;
+          import android.view.Gravity;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.Toast;
+
+          public class App extends Activity {
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  if (!Settings.canDrawOverlays(this)) {
+                      startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                              Uri.parse("package:" + getPackageName())));
+                      Toast.makeText(this, "Allow 'display over other apps', then open Camo again",
+                              Toast.LENGTH_LONG).show();
+                  } else {
+                      Intent i = new Intent(this, OverlayService.class);
+                      if (Build.VERSION.SDK_INT >= 26) {
+                          startForegroundService(i);
+                      } else {
+                          startService(i);
+                      }
+                  }
+                  finish();
+              }
+
+              public static class OverlayService extends Service {
+                  // Percent of screen (landscape), measured on a 2400x1080 paint-mode screenshot.
+                  static final int PIPETTE_X = 62, PIPETTE_Y = 91;  // eyedropper icon
+                  static final int SAMPLE_X = 40, SAMPLE_Y = 56;    // surface point to pick colour from
+                  static final int BUCKET_X = 57, BUCKET_Y = 91;    // paint bucket icon
+                  static final int CHAR_X = 50, CHAR_Y = 56;        // character body
+                  static final String STEP = "0.5";                 // pause between taps, seconds
+                  static final String FAST = "0.15";                // pause between taps in detail mode
+
+                  // Detail mode: small dots of the smallest brush on a grid over the body,
+                  // each dot coloured from the wall sampled SAMPLE_DX percent to the left of that cell.
+                  static final int BRUSH_X = 36, BRUSH_Y = 91;      // smallest brush icon
+                  static final int BODY_X0 = 46, BODY_X1 = 54;      // body bounding box, % of width
+                  static final int BODY_Y0 = 37, BODY_Y1 = 73;      // body bounding box, % of height
+                  static final int GRID_COLS = 4, GRID_ROWS = 7;    // more cells = finer detail, slower
+                  static final int SAMPLE_DX = -12;                 // sample offset, % of width
+
+                  private WindowManager wm;
+                  private LinearLayout root;
+                  private WindowManager.LayoutParams lp;
+                  private final Handler ui = new Handler(Looper.getMainLooper());
+                  private volatile boolean busy;
+
+                  @Override
+                  public IBinder onBind(Intent i) {
+                      return null;
+                  }
+
+                  @Override
+                  public int onStartCommand(Intent i, int flags, int id) {
+                      if (root == null) {
+                          startForeground(1, buildNotification());
+                          showOverlay();
+                      }
+                      return START_STICKY;
+                  }
+
+                  @Override
+                  public void onDestroy() {
+                      if (root != null) {
+                          try {
+                              wm.removeView(root);
+                          } catch (Exception ignored) {
+                          }
+                          root = null;
+                      }
+                      super.onDestroy();
+                  }
+
+                  private Notification buildNotification() {
+                      if (Build.VERSION.SDK_INT >= 26) {
+                          NotificationChannel ch = new NotificationChannel("camo", "Camo",
+                                  NotificationManager.IMPORTANCE_LOW);
+                          getSystemService(NotificationManager.class).createNotificationChannel(ch);
+                          return new Notification.Builder(this, "camo")
+                                  .setContentTitle("Camo overlay active")
+                                  .setSmallIcon(android.R.drawable.ic_menu_edit)
+                                  .build();
+                      }
+                      return new Notification.Builder(this)
+                              .setContentTitle("Camo overlay active")
+                              .setSmallIcon(android.R.drawable.ic_menu_edit)
+                              .build();
+                  }
+
+                  private void showOverlay() {
+                      wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                      root = new LinearLayout(this);
+                      root.setOrientation(LinearLayout.VERTICAL);
+
+                      Button paint = new Button(this);
+                      paint.setText("PAINT");
+                      paint.setAlpha(0.85f);
+                      Button detail = new Button(this);
+                      detail.setText("DETAIL");
+                      detail.setAlpha(0.85f);
+                      Button close = new Button(this);
+                      close.setText("X");
+                      close.setAlpha(0.85f);
+                      root.addView(paint);
+                      root.addView(detail);
+                      root.addView(close);
+
+                      int type = Build.VERSION.SDK_INT >= 26
+                              ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                              : WindowManager.LayoutParams.TYPE_PHONE;
+                      lp = new WindowManager.LayoutParams(
+                              WindowManager.LayoutParams.WRAP_CONTENT,
+                              WindowManager.LayoutParams.WRAP_CONTENT,
+                              type,
+                              WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                      | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                              PixelFormat.TRANSLUCENT);
+                      lp.gravity = Gravity.TOP | Gravity.START;
+                      lp.x = 16;
+                      lp.y = 200;
+
+                      close.setOnClickListener(v -> stopSelf());
+                      detail.setOnClickListener(v -> runDetail());
+
+                      // drag to move, short tap to paint
+                      paint.setOnTouchListener(new View.OnTouchListener() {
+                          int sx, sy;
+                          float tx, ty;
+                          boolean moved;
+
+                          @Override
+                          public boolean onTouch(View v, MotionEvent e) {
+                              switch (e.getActionMasked()) {
+                                  case MotionEvent.ACTION_DOWN:
+                                      sx = lp.x;
+                                      sy = lp.y;
+                                      tx = e.getRawX();
+                                      ty = e.getRawY();
+                                      moved = false;
+                                      return true;
+                                  case MotionEvent.ACTION_MOVE: {
+                                      float dx = e.getRawX() - tx;
+                                      float dy = e.getRawY() - ty;
+                                      if (Math.abs(dx) > 15 || Math.abs(dy) > 15) {
+                                          moved = true;
+                                      }
+                                      if (moved) {
+                                          lp.x = sx + (int) dx;
+                                          lp.y = sy + (int) dy;
+                                          wm.updateViewLayout(root, lp);
+                                      }
+                                      return true;
+                                  }
+                                  case MotionEvent.ACTION_UP:
+                                      if (!moved) {
+                                          runMacro();
+                                      }
+                                      return true;
+                                  default:
+                                      return false;
+                              }
+                          }
+                      });
+
+                      wm.addView(root, lp);
+                  }
+
+                  private String tap(int w, int h, double px, double py) {
+                      return "input tap " + (int) (w * px / 100) + " " + (int) (h * py / 100) + "; ";
+                  }
+
+                  private int[] screen() {
+                      DisplayMetrics m = new DisplayMetrics();
+                      wm.getDefaultDisplay().getRealMetrics(m);
+                      return new int[]{m.widthPixels, m.heightPixels};
+                  }
+
+                  private void runMacro() {
+                      int[] sz = screen();
+                      int w = sz[0];
+                      int h = sz[1];
+                      execRoot(tap(w, h, PIPETTE_X, PIPETTE_Y) + "sleep " + STEP + "; "
+                              + tap(w, h, SAMPLE_X, SAMPLE_Y) + "sleep " + STEP + "; "
+                              + tap(w, h, BUCKET_X, BUCKET_Y) + "sleep " + STEP + "; "
+                              + tap(w, h, CHAR_X, CHAR_Y));
+                  }
+
+                  private void runDetail() {
+                      int[] sz = screen();
+                      int w = sz[0];
+                      int h = sz[1];
+                      StringBuilder sb = new StringBuilder();
+                      sb.append(tap(w, h, BRUSH_X, BRUSH_Y));
+                      for (int r = 0; r < GRID_ROWS; r++) {
+                          for (int c = 0; c < GRID_COLS; c++) {
+                              double px = BODY_X0 + (c + 0.5) * (BODY_X1 - BODY_X0) / GRID_COLS;
+                              double py = BODY_Y0 + (r + 0.5) * (BODY_Y1 - BODY_Y0) / GRID_ROWS;
+                              sb.append(tap(w, h, PIPETTE_X, PIPETTE_Y)).append("sleep ").append(FAST).append("; ");
+                              sb.append(tap(w, h, px + SAMPLE_DX, py)).append("sleep ").append(FAST).append("; ");
+                              sb.append(tap(w, h, BRUSH_X, BRUSH_Y)).append("sleep ").append(FAST).append("; ");
+                              sb.append(tap(w, h, px, py));
+                          }
+                      }
+                      execRoot(sb.toString());
+                  }
+
+                  private void execRoot(final String cmd) {
+                      if (busy) {
+                          toast("still running");
+                          return;
+                      }
+                      busy = true;
+                      new Thread(() -> {
+                          try {
+                              int rc = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd}).waitFor();
+                              if (rc != 0) {
+                                  toast("su failed, code " + rc);
+                              }
+                          } catch (Exception ex) {
+                              toast("no root: " + ex.getMessage());
+                          } finally {
+                              busy = false;
+                          }
+                      }).start();
+                  }
+
+                  private void toast(final String s) {
+                      ui.post(() -> Toast.makeText(this, s, Toast.LENGTH_SHORT).show());
+                  }
+              }
+          }
+          CAMO_EOF
+
+      - name: build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: camo-apk
+          path: build/outputs/apk/debug/*.apk
